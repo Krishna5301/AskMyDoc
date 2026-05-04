@@ -17,7 +17,7 @@ openai==1.30.5
 
 # Vector store
 faiss-cpu==1.13.2
-numpy==1.26.4
+numpy>=1.27.0
 
 # Document loading — PDF and Word (.docx)
 pypdf==3.17.4
