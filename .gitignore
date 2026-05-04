@@ -44,7 +44,7 @@ htmlcov/
 
 # Ruff / linting
 .ruff_cache/
-
+*.Rhistory
 # Packaging
 pip-wheel-metadata/
 
