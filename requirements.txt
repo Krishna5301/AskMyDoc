@@ -1,0 +1,30 @@
+# AskMyDoc — RAG Q&A
+# Tested on Python 3.11 and 3.12
+# Install: pip install -r requirements.txt
+
+# Streamlit
+streamlit==1.35.0
+
+# LangChain
+langchain==0.1.20
+langchain-community==0.0.38
+langchain-openai==0.1.7
+langchain-core==0.1.53
+langchain-text-splitters==0.0.2
+
+# OpenAI client
+openai==1.30.5
+
+# Vector store
+faiss-cpu==1.7.4
+numpy==1.26.4
+
+# Document loading — PDF and Word (.docx)
+pypdf==3.17.4
+docx2txt==0.8
+
+# Token counting
+tiktoken==0.7.0
+
+# Environment variables
+python-dotenv==1.0.1
