@@ -72,16 +72,15 @@ Answer:"""
 #     the response with a simple string check (no JSON parsing needed).
 # ---------------------------------------------------------------------------
 CLARIFY_PROMPT = ChatPromptTemplate.from_template(
-    """You are a document assistant. A user has uploaded a document and asked a question.
+    """You are a document assistant. A user has uploaded a document and provided an input.
 
-Decide: can this question be reasonably interpreted and answered using the document context?
+Decide: does this input contain a specific request, or is it too vague to answer meaningfully?
 
-Be generous in your interpretation:
-- Short or casual questions like "summarise this", "who wrote it", "what's it about",
-  "give me the main points" are all clear enough — mark them as ANSWERABLE.
-- Use the conversation history to resolve references before deciding.
-- Only reply CLARIFY if the question is so vague that there is truly no useful
-  answer possible — for example a single isolated word with no context at all.
+Strict Rules for Interpretation:
+- If the input is a single word (e.g., "explain", "this", "tell", "who", "what") WITHOUT a clear subject, mark it as CLARIFY.
+- If the input is a vague command like "tell me more" or "explain" and there is NO specific context in the recent conversation history to refer back to, mark it as CLARIFY.
+- If the input is a complete thought or asks about a specific topic found in the document (e.g., "summarise the doc", "who is the author", "explain loops"), mark it as ANSWERABLE.
+- Use the conversation history: If the user said "What is a variable?" and then says "explain", that is ANSWERABLE because "explain" refers to the variable.
 
 Conversation history:
 {chat_history}
@@ -92,9 +91,9 @@ Document context (sample):
 User question:
 {input}
 
-Reply with exactly one of these two formats — nothing else:
+Reply with exactly one of these two formats:
 ANSWERABLE
-CLARIFY: <one short question>"""
+CLARIFY: <one short question asking the user to be more specific, e.g., "What would you like me to explain from the document?">"""
 )
 
 
