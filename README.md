@@ -1,5 +1,11 @@
 # AskMyDoc
 
+> **Newer:** [AskMyDoc v2](https://github.com/Krishna5301/askmydoc-v2) — evaluated, permission-aware RAG over UK legislation and contracts, with every design choice measured on a 98-question test set.
+
+![AskMyDoc asks a clarifying question when a request is vague, then answers with page citations](docs/clarify_and_cite.png)
+
+*A vague request ("explain") gets a clarifying question; the answer cites the pages it came from.*
+
 A RAG-powered (Retrieval-Augmented Generation) document assistant that lets you upload PDFs or Word documents and converse with them in plain English. Instead of hunting for keywords, you get precise, grounded answers drawn directly from the text—complete with page citations so you can verify the information yourself.
 
 Built with **LangChain**, **OpenAI**, **FAISS**, and **Streamlit**.
@@ -66,8 +72,8 @@ Answer + Page Citations --> UI
 
 ### 1. Clone the repository
 ```bash
-git clone [https://github.com/Krishna5301/askmydoc.git](https://github.com/Krishna5301/askmydoc.git)
-cd askmydoc
+git clone https://github.com/Krishna5301/AskMyDoc.git
+cd AskMyDoc
 ```
 
 ### 2. Create a virtual environment
@@ -138,4 +144,4 @@ Future updates planned for the project:
 
 - LinkedIn: linkedin.com/in/krishnachaitanyagoudmakthala
 - GitHub: github.com/Krishna5301
-- Email: makthalakrishnachaitanya@gmail.com
+- Email: krishnachaitanyagoudmakthala@gmail.com
