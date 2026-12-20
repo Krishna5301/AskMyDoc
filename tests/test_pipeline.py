@@ -152,6 +152,31 @@ def test_follow_up_is_rewritten_for_retrieval(tmp_path):
     assert result["search_query"] == "educational background degrees"
 
 
+def test_neighbour_expansion_keeps_ranking_and_adds_adjacent_chunks(tmp_path):
+    from langchain_core.documents import Document
+    from src.rag_pipeline import RAGPipeline, EXPAND_TOP_N
+    with patch("src.rag_pipeline.OpenAIEmbeddings"), patch("src.rag_pipeline.ChatOpenAI"):
+        rag = RAGPipeline(api_key="k", top_k=5)
+    rag.chunks = [Document(page_content=f"chunk {i}", metadata={"chunk_id": i, "page": 0}) for i in range(20)]
+    hits = [rag.chunks[i] for i in (10, 3, 15, 7, 18)]
+    out = rag._expand_with_neighbours(hits)
+    ids = [d.metadata["chunk_id"] for d in out]
+    # Top-3 hits get neighbours, grouped and ordered by best hit rank
+    assert ids[:3] == [9, 10, 11] and ids[3:6] == [2, 3, 4] and ids[6:9] == [14, 15, 16]
+    # Lower-ranked hits are kept as-is, without neighbours
+    assert 7 in ids and 18 in ids and 6 not in ids and 19 not in ids
+    assert sum(not d.metadata["neighbour"] for d in out) == 5
+    assert EXPAND_TOP_N == 3
+
+
+def test_overlap_is_removed_when_joining_adjacent_chunks():
+    from src.rag_pipeline import _strip_overlap
+    prev = "The employer must not take money from their final pay unless"
+    cur = "from their final pay unless it's been agreed beforehand in writing."
+    assert _strip_overlap(prev, cur) == "it's been agreed beforehand in writing."
+    assert _strip_overlap("abc", "xyz") == "xyz"
+
+
 def test_parse_search_query_fallbacks():
     from src.rag_pipeline import RAGPipeline
     assert RAGPipeline._parse_search_query("ANSWERABLE", "q?") == "q?"

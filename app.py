@@ -175,7 +175,8 @@ def _render_sources(sources: list):
     )
     with st.expander("Show retrieved excerpts", expanded=False):
         for i, s in enumerate(sources, 1):
-            st.markdown(f"**{i}. {s['label']}**")
+            extra = " · adjacent text, added for context" if s.get("neighbour") else ""
+            st.markdown(f"**{i}. {s['label']}**{extra}")
             st.caption(s["text"][:700] + ("…" if len(s["text"]) > 700 else ""))
 
 

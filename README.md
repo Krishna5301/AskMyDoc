@@ -78,6 +78,21 @@ Each question costs two model calls (gate + answer). The model is set by `OPENAI
 
 ---
 
+## 📏 Evaluation
+
+Tested on question sets over three public GOV.UK guides, including one document used only for the final test. Answer keys are tied to verbatim quotes from the documents, the test set was frozen before its first run, and scoring is rule-based (no AI judge).
+
+| Independent test set (74 turns) | Result |
+|:--- |:--- |
+| All turns, as scored | **69/74 (93%)** |
+| Follow-up turns in multi-turn conversations | 26/27 |
+| Calculations applying the document's rules to new numbers | 7/7 |
+| Correct page/excerpt cited | 61/63 |
+
+Two of the five failures are marking errors; the three real ones (two retrieval misses, one multi-rule reasoning slip) are documented. Method, limitations and every answer: [`eval/`](eval/README.md).
+
+---
+
 ##  Getting Started
 
 ### 1. Clone the repository
