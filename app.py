@@ -424,8 +424,10 @@ else:
                         and not result.get("not_found")):
                     with st.spinner("Scoring response..."):
                         try:
+                            # Score relevancy against the interpreted question, so a
+                            # follow-up like "explain" is judged on what it meant.
                             score_obj = st.session_state.evaluator.score(
-                                question=prompt,
+                                question=result.get("search_query") or prompt,
                                 answer=answer,
                                 contexts=result.get("contexts", []),
                             )
