@@ -132,6 +132,41 @@ def test_end_to_end_clarify_and_not_found(tmp_path):
     assert r2["not_found"]
 
 
+def test_follow_up_is_rewritten_for_retrieval(tmp_path):
+    from langchain_core.documents import Document
+    rag, pdf = _fake_pipeline(tmp_path, [
+        "ANSWERABLE: educational background degrees",
+        "MSc Data Science (p.2).",
+    ])
+    pages = [Document(page_content="Experience at a company. " * 20, metadata={"page": 0}),
+             Document(page_content="Education: MSc Data Science. " * 20, metadata={"page": 1})]
+    with patch.object(type(rag), "_load_file", staticmethod(lambda p: pages)):
+        rag.load_document(str(pdf))
+    searched = []
+    original = rag.retrieve
+    rag.retrieve = lambda q: searched.append(q) or original(q)
+    history = [{"role": "user", "content": "his education?"},
+               {"role": "assistant", "content": "MSc Data Science (p.2)."}]
+    result = rag.query("explain", chat_history=history)
+    assert searched == ["explain", "educational background degrees"]
+    assert result["search_query"] == "educational background degrees"
+
+
+def test_parse_search_query_fallbacks():
+    from src.rag_pipeline import RAGPipeline
+    assert RAGPipeline._parse_search_query("ANSWERABLE", "q?") == "q?"
+    assert RAGPipeline._parse_search_query('ANSWERABLE: "fees"', "q?") == "fees"
+    assert RAGPipeline._parse_search_query("ANSWERABLE:   ", "q?") == "q?"
+
+
+def test_sample_document_is_readable():
+    from pypdf import PdfReader
+    reader = PdfReader("samples/uk_holiday_entitlement_guide.pdf")
+    text = " ".join(p.extract_text() for p in reader.pages)
+    assert len(reader.pages) >= 5
+    assert "5.6 weeks" in text and "Open Government Licence" in text
+
+
 def test_empty_document_rejected(tmp_path):
     from langchain_core.documents import Document
     rag, pdf = _fake_pipeline(tmp_path, ["x"])

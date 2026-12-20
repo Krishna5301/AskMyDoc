@@ -60,6 +60,10 @@ Grounding rules:
   support and say plainly what the document does not cover.
 - If the excerpts do not contain the answer at all, reply with exactly:
   "{not_found}"
+- Speak about "the document", never about "the excerpts" or "the context".
+- Stay consistent with your earlier answers in the conversation. If an earlier
+  answer stated something the current excerpts don't show, don't contradict it
+  or claim the document lacks it.
 
 How to format your answers:
 - Use bullet points for lists of facts or items
@@ -85,11 +89,16 @@ Answer:"""
 
 
 # ---------------------------------------------------------------------------
-# Prompt 2: Clarification gate
+# Prompt 2: Clarification gate + follow-up rewriting
 #
 # Before answering, we ask the model whether the user's input is specific
 # enough to answer. A bare "explain" with no earlier context gets a short
 # clarifying question back instead of a guessed answer.
+#
+# In the same call, an answerable follow-up ("explain", "tell me more about
+# that") is rewritten into a self-contained search query using the chat
+# history, so retrieval searches for the actual subject rather than the
+# literal word "explain". No extra model call is needed.
 #
 # The model must reply in exactly one of two formats so the result can be
 # parsed with a simple string check.
@@ -115,7 +124,7 @@ User question:
 {input}
 
 Reply with exactly one of these two formats:
-ANSWERABLE
+ANSWERABLE: <the user's request rewritten as a short, self-contained search query, replacing words like "it", "that", "explain" or "more" with the subject they refer to in the conversation history. If the input is already self-contained, repeat it unchanged.>
 CLARIFY: <one short question asking the user to be more specific, e.g., "What would you like me to explain from the document?">"""
 )
 
@@ -361,12 +370,26 @@ class RAGPipeline:
                 "contexts": [],
                 "needs_clarification": True,
                 "not_found": False,
+                "search_query": question,
             }
 
+        # ── Follow-up rewriting ───────────────────────────────────────────
+        # If the gate rewrote the question (e.g. "explain" → "educational
+        # background details"), search again with the rewritten query.
+        # This is an embedding lookup only, not an extra model call.
+        search_query = self._parse_search_query(clarify, question)
+        if search_query.lower() != question.strip().lower():
+            docs = self.retrieve(search_query)
+            context_text = self._format_context(docs)
+
         # ── Grounded answer ───────────────────────────────────────────────
+        question_for_model = question
+        if search_query.lower() != question.strip().lower():
+            question_for_model = f"{question}\n(Interpreted as: {search_query})"
+
         answer = _text((RAG_PROMPT | self.llm).invoke({
             "context": context_text,
-            "input": question,
+            "input": question_for_model,
             "chat_history": history_text,
             "not_found": NOT_FOUND_MESSAGE,
         }))
@@ -382,7 +405,17 @@ class RAGPipeline:
             "contexts": [d.page_content for d in docs],
             "needs_clarification": False,
             "not_found": answer.strip().strip('"').startswith(NOT_FOUND_MESSAGE),
+            "search_query": search_query,
         }
+
+    @staticmethod
+    def _parse_search_query(gate_reply: str, question: str) -> str:
+        """Extract the rewritten query from 'ANSWERABLE: <query>'; fall back to the question."""
+        if ":" in gate_reply and gate_reply.upper().startswith("ANSWERABLE"):
+            rewritten = gate_reply.split(":", 1)[1].strip().strip('"').strip()
+            if rewritten and len(rewritten) <= 300:
+                return rewritten
+        return question.strip()
 
     def save_index(self, path: str = "faiss_index") -> str:
         """Persist the FAISS index to disk (not used by the app; kept for reuse)."""

@@ -40,6 +40,17 @@ MAX_DOCUMENTS_PER_SESSION = 5
 MAX_EVAL_QUESTIONS = 5
 MAX_SUITE_RUNS_PER_SESSION = 2
 
+# Sample document so visitors can try the app without their own file.
+# Source: GOV.UK "Holiday entitlement" guide, Open Government Licence v3.0.
+SAMPLE_DOC_PATH = str(Path(__file__).parent / "samples" / "uk_holiday_entitlement_guide.pdf")
+SAMPLE_DOC_NAME = "Sample: UK holiday entitlement guide (GOV.UK).pdf"
+SAMPLE_QUESTIONS = [
+    "How many days of paid holiday does someone working 3 days a week get?",
+    "How much notice must a worker give to take 5 days off?",
+    "Can unused leave be carried over to next year?",
+    "What is the national minimum wage?",   # not in the guide: shows the "not found" behaviour
+]
+
 # ---------------------------------------------------------------------------
 # Page configuration
 # ---------------------------------------------------------------------------
@@ -116,6 +127,7 @@ defaults = {
     "questions_used":  0,
     "documents_used":  0,
     "suite_runs":      0,
+    "pending_prompt":  None,    # Set when a suggested question is clicked
 }
 for key, val in defaults.items():
     if key not in st.session_state:
@@ -208,15 +220,26 @@ with st.sidebar:
 
     st.divider()
 
-    # --- Process button ---
+    # --- Process buttons ---
     process_clicked = st.button("Process document", use_container_width=True)
+    sample_clicked = st.button(
+        "Or try a sample document", use_container_width=True,
+        help="Loads a short public UK guide on holiday entitlement (GOV.UK, Open Government Licence).",
+    )
 
-    if process_clicked:
-        if not uploaded_file:
+    # Treat the sample like an upload so it goes through the same checks and pipeline
+    source_name = source_path = None
+    if sample_clicked:
+        source_name, source_path = SAMPLE_DOC_NAME, SAMPLE_DOC_PATH
+    elif process_clicked and uploaded_file:
+        source_name = uploaded_file.name
+
+    if process_clicked or sample_clicked:
+        if not source_name:
             st.warning("Please upload a document first.")
         elif not OPENAI_API_KEY or OPENAI_API_KEY.startswith("your"):
             st.warning("No API key found. Set OPENAI_API_KEY in your .env file (or in the app's Secrets).")
-        elif uploaded_file.size > MAX_UPLOAD_MB * 1024 * 1024:
+        elif not source_path and uploaded_file.size > MAX_UPLOAD_MB * 1024 * 1024:
             st.warning(f"File is larger than {MAX_UPLOAD_MB} MB. Please upload a smaller document.")
         elif st.session_state.documents_used >= MAX_DOCUMENTS_PER_SESSION:
             st.warning(
@@ -226,23 +249,28 @@ with st.sidebar:
         else:
             with st.spinner("Reading and indexing document..."):
                 try:
-                    suffix = Path(uploaded_file.name).suffix
-                    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-                    tmp.write(uploaded_file.getbuffer())
-                    tmp.flush()
-                    tmp_path = tmp.name
-                    tmp.close()
-
                     st.session_state.documents_used += 1
                     rag = RAGPipeline(api_key=OPENAI_API_KEY, chunk_size=chunk_size, top_k=top_k)
-                    try:
-                        n_chunks = rag.load_document(tmp_path)
-                    finally:
-                        os.unlink(tmp_path)
+
+                    if source_path:
+                        n_chunks = rag.load_document(source_path)
+                    else:
+                        # Write the upload to a temporary file for the loaders,
+                        # then delete it straight away.
+                        suffix = Path(uploaded_file.name).suffix
+                        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+                        tmp.write(uploaded_file.getbuffer())
+                        tmp.flush()
+                        tmp_path = tmp.name
+                        tmp.close()
+                        try:
+                            n_chunks = rag.load_document(tmp_path)
+                        finally:
+                            os.unlink(tmp_path)
 
                     st.session_state.rag          = rag
                     st.session_state.doc_loaded   = True
-                    st.session_state.doc_name     = uploaded_file.name
+                    st.session_state.doc_name     = source_name
                     st.session_state.chunk_count  = n_chunks
                     st.session_state.messages     = []
                     st.session_state.doc_summary  = None
@@ -312,7 +340,7 @@ st.divider()
 
 # ── Empty state ──────────────────────────────────────────────────────────────
 if not st.session_state.doc_loaded:
-    st.info("👈 Upload a PDF or Word document from the sidebar, then click **Process document** to get started.")
+    st.info("👈 Upload a PDF or Word document from the sidebar, then click **Process document** — or click **Or try a sample document** to test it in one click.")
     st.markdown("""
     **How it works:**
     1. **Upload** — Select a PDF or Word file via the sidebar
@@ -359,7 +387,19 @@ else:
             f"Demo limit reached: {MAX_QUESTIONS_PER_SESSION} questions per session. "
             "Reload the page to start a new session."
         )
-    prompt = st.chat_input("Ask something about the document...", disabled=limit_reached)
+    # Suggested questions for the sample document (shown until the first question)
+    if (st.session_state.doc_name == SAMPLE_DOC_NAME and not st.session_state.messages
+            and not st.session_state.pending_prompt and not limit_reached):
+        st.markdown("**Try one of these, or type your own below:**")
+        for i, q in enumerate(SAMPLE_QUESTIONS):
+            label = q + ("  — not in the guide, so it should say so" if i == len(SAMPLE_QUESTIONS) - 1 else "")
+            if st.button(label, key=f"sample_q_{i}"):
+                st.session_state.pending_prompt = q
+                st.rerun()
+
+    typed = st.chat_input("Ask something about the document...", disabled=limit_reached)
+    prompt = typed or st.session_state.pending_prompt
+    st.session_state.pending_prompt = None
 
     if prompt and not limit_reached:
         st.session_state.questions_used += 1
