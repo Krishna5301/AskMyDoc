@@ -2,51 +2,79 @@ import os
 from typing import Dict, Any, List
 
 from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
-from langchain.chains.combine_documents import create_stuff_documents_chain
-from langchain.chains.retrieval import create_retrieval_chain
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 # ---------------------------------------------------------------------------
-# Prompt 1: Main Q&A prompt (with conversation memory)
+# Model configuration
 #
-# This is the core instruction set given to GPT when answering user questions.
-# It tells the model:
-#   - What kind of assistant it is (handles any document type)
-#   - How to format responses (bullets, tables, steps, paragraphs)
-#   - How to use conversation history to resolve follow-up references
-#   - What to do when the document doesn't fully answer the question
+# Both can be overridden with environment variables, so the model can be
+# changed without touching code when OpenAI retires one.
+#   OPENAI_MODEL            — chat model used for answers (default gpt-6-luna)
+#   OPENAI_REASONING_EFFORT — reasoning effort for reasoning models
+#                             ("none", "low", "medium", ...). "low" keeps
+#                             answers fast and cheap for document Q&A.
+# ---------------------------------------------------------------------------
+DEFAULT_CHAT_MODEL = "gpt-6-luna"
+DEFAULT_REASONING_EFFORT = "low"
+EMBEDDING_MODEL = "text-embedding-3-small"
+
+# Only the most recent messages are sent back to the model as conversation
+# memory. This keeps prompts (and cost) bounded in long chats.
+MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_CHARS_PER_MESSAGE = 1500
+
+# Upper bound on chunks per document, so a very large upload cannot run up
+# embedding time or cost.
+MAX_CHUNKS = 4000
+
+NOT_FOUND_MESSAGE = "I couldn't find this in the document."
+
+
+# ---------------------------------------------------------------------------
+# Prompt 1: Main Q&A prompt (grounded, with citations and conversation memory)
 #
-# The three placeholders are filled at query time:
-#   {chat_history} — previous turns formatted as plain text
-#   {context}      — the top-k chunks retrieved from FAISS
+# The model must answer only from the retrieved excerpts. Each excerpt is
+# labelled with where it came from (e.g. [p.12] for a PDF page), and the model
+# cites those labels after each point so every claim can be checked.
+#
+# Placeholders filled at query time:
+#   {chat_history} — recent turns formatted as plain text
+#   {context}      — the top-k retrieved excerpts, each with its label
 #   {input}        — the user's current question
 # ---------------------------------------------------------------------------
 RAG_PROMPT = ChatPromptTemplate.from_template(
-    """You are an intelligent document assistant. You can read and understand
-any type of document — resumes, reports, invoices, contracts, research papers,
-booking confirmations, legal documents, or anything else uploaded.
+    """You are a document assistant. You answer questions about a document the
+user uploaded, using ONLY the excerpts provided below.
+
+Grounding rules:
+- Use only information stated in the excerpts. Do not use outside knowledge
+  and do not guess.
+- After each point or sentence that uses the document, cite the label of the
+  excerpt it came from, exactly as written, e.g. (p.12) or (excerpt 3).
+- If the excerpts only partly answer the question, answer the part they
+  support and say plainly what the document does not cover.
+- If the excerpts do not contain the answer at all, reply with exactly:
+  "{not_found}"
 
 How to format your answers:
-- Use bullet points for lists of facts, features, or items
-- Use a markdown table if comparing multiple items or showing structured data
-- Use numbered steps if describing a process or sequence
-- Use short paragraphs for explanations or summaries
-- Bold key terms, names, dates, and important values
+- Use bullet points for lists of facts or items
+- Use a markdown table when comparing several items
+- Use numbered steps for a process or sequence
+- Bold key names, dates and values
 
-If the context does not fully answer the question, say clearly what you do
-know and what information is missing from the document.
-
-Use the conversation history to understand follow-up questions and references
-like "he", "she", "it", "they", "that", "the previous one".
+Use the conversation history only to understand follow-up references such as
+"he", "it", "that one" or "the previous point". Facts must still come from the
+excerpts.
 
 Conversation history:
 {chat_history}
 
-Document context:
+Document excerpts:
 {context}
 
 Question:
@@ -59,17 +87,12 @@ Answer:"""
 # ---------------------------------------------------------------------------
 # Prompt 2: Clarification gate
 #
-# Before running the full RAG chain, we first ask the model whether the
-# user's question is interpretable at all. This avoids wasting tokens on
-# questions that are too vague to answer meaningfully.
+# Before answering, we ask the model whether the user's input is specific
+# enough to answer. A bare "explain" with no earlier context gets a short
+# clarifying question back instead of a guessed answer.
 #
-# Design decisions:
-#   - The prompt is intentionally generous — short/casual questions like
-#     "summarise this" or "who wrote it" are marked ANSWERABLE.
-#   - CLARIFY is only triggered when the question is truly uninterpretable
-#     (e.g. a single random word with no context).
-#   - The model must reply in exactly one of two formats so we can parse
-#     the response with a simple string check (no JSON parsing needed).
+# The model must reply in exactly one of two formats so the result can be
+# parsed with a simple string check.
 # ---------------------------------------------------------------------------
 CLARIFY_PROMPT = ChatPromptTemplate.from_template(
     """You are a document assistant. A user has uploaded a document and provided an input.
@@ -98,17 +121,15 @@ CLARIFY: <one short question asking the user to be more specific, e.g., "What wo
 
 
 # ---------------------------------------------------------------------------
-# Prompt 3: Document overview / summary (runs once on document load)
+# Prompt 3: Document overview (runs once on document load)
 #
-# After indexing, we automatically generate a structured summary of the whole
-# document so the user immediately understands what they uploaded.
-#
-# The fixed format (type, author, purpose, topics, date, takeaway) works
-# across all document types — resumes, papers, contracts, invoices, etc.
+# After indexing, a structured overview is generated from a broad sample of
+# excerpts so the user immediately sees what they uploaded.
 # ---------------------------------------------------------------------------
 SUMMARY_PROMPT = ChatPromptTemplate.from_template(
-    """You are a document analyst. Based on the content below, write a structured
-overview of this document. Keep it factual and concise.
+    """You are a document analyst. Based only on the excerpts below, write a
+structured overview of this document. Keep it factual and concise. If a field
+is not stated in the excerpts, write "Not specified".
 
 Format:
 
@@ -125,91 +146,121 @@ Key topics:
 Date or period: (any relevant dates, or "Not specified")
 Key takeaway: (the single most important thing to know, in one sentence)
 
-Document content:
+Document excerpts:
 {context}"""
 )
+
+
+def _text(message) -> str:
+    """Return the text of a chat model response as a plain string."""
+    content = getattr(message, "content", message)
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                parts.append(block.get("text", ""))
+            else:
+                parts.append(str(block))
+        content = "".join(parts)
+    return str(content).strip()
 
 
 # ---------------------------------------------------------------------------
 # RAGPipeline — the core AI engine of this project
 #
-# This class encapsulates the entire Retrieval-Augmented Generation workflow:
-#
 #   1. LOAD    — parse PDF or DOCX into LangChain Document objects
 #   2. SPLIT   — cut documents into overlapping chunks for finer retrieval
-#   3. EMBED   — convert chunks to vector representations (OpenAI embeddings)
-#   4. INDEX   — store vectors in a FAISS in-memory index for fast similarity search
+#   3. EMBED   — convert chunks to vectors (OpenAI embeddings)
+#   4. INDEX   — store vectors in an in-memory FAISS index
 #   5. QUERY   — for each user question:
-#                  a. check if the question is interpretable (clarification gate)
-#                  b. retrieve the top-k most relevant chunks from FAISS
-#                  c. pass chunks + question + chat history to GPT
-#                  d. return the grounded answer with source page numbers
+#                  a. retrieve the top-k most relevant chunks (once)
+#                  b. check the question is specific enough (clarification gate)
+#                  c. pass the labelled chunks + question + recent history to
+#                     the model, which answers only from them and cites labels
+#                  d. return the answer plus the retrieved excerpts
 # ---------------------------------------------------------------------------
 class RAGPipeline:
 
     def __init__(self, api_key: str, chunk_size: int = 500, top_k: int = 5):
         """
-        Initialise the pipeline with user-chosen hyperparameters.
-
         Parameters
         ----------
-        api_key    : OpenAI API key (loaded from .env via app.py)
+        api_key    : OpenAI API key (from the environment / Streamlit secrets)
         chunk_size : characters per chunk (controls retrieval granularity)
-        top_k      : number of chunks retrieved per query
+        top_k      : number of chunks retrieved per question
         """
         self.api_key = api_key
         self.chunk_size = chunk_size
         self.top_k = top_k
-        self.vectorstore = None  # Populated by load_document()
-        self.qa_chain = None     # Populated by load_document()
+        self.vectorstore = None   # Populated by load_document()
+        self.is_paged = False     # True for PDFs (page numbers available)
 
-        # Set key in environment so LangChain's OpenAI wrappers pick it up
-        os.environ["OPENAI_API_KEY"] = api_key
+        model = os.getenv("OPENAI_MODEL", DEFAULT_CHAT_MODEL)
+        effort = os.getenv("OPENAI_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
 
-        # text-embedding-3-small: fast, cheap, and accurate enough for document Q&A
-        self.embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+        self.embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL, api_key=api_key)
 
-        # temperature=0 ensures deterministic, factual answers (no creativity)
-        self.llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0)
+        # Reasoning models do not accept a temperature setting, so none is
+        # passed; answers are kept factual by the grounding prompt instead.
+        self.llm = ChatOpenAI(
+            model=model,
+            api_key=api_key,
+            reasoning_effort=effort,
+            use_responses_api=False,
+            timeout=60,
+            max_retries=2,
+        )
 
     # -----------------------------------------------------------------------
     # Private helpers
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _load_file(file_path: str):
-        """
-        Load a PDF or DOCX file and return a list of LangChain Document objects.
-        Each Document contains a page_content string and metadata (e.g. page number).
-        """
+    def _load_file(file_path: str) -> List[Document]:
+        """Load a PDF or DOCX file into LangChain Document objects."""
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".pdf":
             return PyPDFLoader(file_path).load()
-        elif ext in (".docx", ".doc"):
+        if ext == ".docx":
             return Docx2txtLoader(file_path).load()
-        else:
-            raise ValueError(
-                f"Unsupported file type: {ext}. "
-                "Please upload a PDF or Word (.docx) file."
-            )
+        raise ValueError(
+            f"Unsupported file type: {ext}. "
+            "Please upload a PDF or Word (.docx) file."
+        )
 
     @staticmethod
     def _format_history(messages: List[Dict]) -> str:
         """
-        Convert the Streamlit session messages list into a plain-text block
-        that can be injected into the prompt templates.
-
-        Example output:
-            User: what is this document about?
-            Assistant: It is a resume for Krishna Makthala...
+        Convert the most recent chat messages into a plain-text block for the
+        prompt. Clarification prompts are skipped and long messages trimmed.
         """
-        if not messages:
+        usable = [m for m in (messages or []) if not m.get("needs_clarification")]
+        recent = usable[-MAX_HISTORY_MESSAGES:]
+        if not recent:
             return "No previous conversation."
         lines = []
-        for m in messages:
+        for m in recent:
             role = "User" if m["role"] == "user" else "Assistant"
-            lines.append(f"{role}: {m['content']}")
+            content = m["content"]
+            if len(content) > MAX_HISTORY_CHARS_PER_MESSAGE:
+                content = content[:MAX_HISTORY_CHARS_PER_MESSAGE] + " ..."
+            lines.append(f"{role}: {content}")
         return "\n".join(lines)
+
+    def _label(self, doc: Document) -> str:
+        """Human-readable location label for a chunk, e.g. 'p.12' or 'excerpt 3'."""
+        if self.is_paged and "page" in doc.metadata:
+            return f"p.{int(doc.metadata['page']) + 1}"
+        return f"excerpt {doc.metadata.get('chunk_id', 0) + 1}"
+
+    def _format_context(self, docs: List[Document]) -> str:
+        return "\n\n".join(f"[{self._label(d)}]\n{d.page_content}" for d in docs)
+
+    def retrieve(self, question: str) -> List[Document]:
+        """Return the top-k chunks most similar to the question."""
+        if not self.vectorstore:
+            raise ValueError("No document loaded. Call load_document() first.")
+        return self.vectorstore.similarity_search(question, k=self.top_k)
 
     # -----------------------------------------------------------------------
     # Public API
@@ -217,151 +268,124 @@ class RAGPipeline:
 
     def load_document(self, file_path: str) -> int:
         """
-        Full ingestion pipeline: load → split → embed → index → build chain.
-        Called once per document upload from app.py.
-
-        Returns the number of chunks created (displayed in the sidebar).
+        Ingestion: load → split → embed → index.
+        Returns the number of chunks created.
         """
         pages = self._load_file(file_path)
+        self.is_paged = file_path.lower().endswith(".pdf")
 
-        # RecursiveCharacterTextSplitter tries to split on paragraph breaks first,
-        # then sentences, then words — preserving natural language boundaries.
-        # 15% overlap ensures sentences at chunk edges are not lost between chunks.
+        if not any(p.page_content.strip() for p in pages):
+            raise ValueError(
+                "No readable text found. If this is a scanned PDF, it needs "
+                "OCR first; this app reads text-based PDFs and Word files."
+            )
+
+        # Split on paragraph breaks first, then lines, sentences and words.
+        # 15% overlap keeps sentences at chunk edges from being lost.
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.chunk_size,
             chunk_overlap=int(self.chunk_size * 0.15),
             separators=["\n\n", "\n", ". ", " ", ""],
         )
-        chunks = splitter.split_documents(pages)
+        chunks = [c for c in splitter.split_documents(pages) if c.page_content.strip()]
 
-        # FAISS.from_documents embeds all chunks and builds the in-memory index.
-        # This is the most compute/cost-intensive step — it calls the OpenAI
-        # embeddings API once per chunk.
+        if len(chunks) > MAX_CHUNKS:
+            raise ValueError(
+                f"This document is too large for the demo ({len(chunks)} chunks; "
+                f"limit {MAX_CHUNKS}). Try a shorter document or a larger chunk size."
+            )
+
+        for i, c in enumerate(chunks):
+            c.metadata["chunk_id"] = i
+
+        # Embeds every chunk (batched API calls) and builds the in-memory index.
         self.vectorstore = FAISS.from_documents(chunks, self.embeddings)
-
-        # Build the LangChain retrieval chain:
-        #   retriever       — wraps FAISS, fetches top-k chunks by cosine similarity
-        #   document_chain  — stuffs retrieved chunks into the RAG_PROMPT and calls GPT
-        #   qa_chain        — wires retriever → document_chain into one callable
-        retriever = self.vectorstore.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": self.top_k},
-        )
-        document_chain = create_stuff_documents_chain(self.llm, RAG_PROMPT)
-        self.qa_chain = create_retrieval_chain(retriever, document_chain)
-
         return len(chunks)
 
     def summarize_document(self) -> str:
         """
-        Generate a structured plain-English overview of the loaded document.
-        Called automatically after indexing and shown as a collapsible expander.
-
-        We retrieve more chunks than usual (up to 2× top_k, max 8) using a
-        broad query so the summary covers the whole document, not just one section.
+        Generate a structured overview of the loaded document from a broad
+        sample of chunks (up to 2× top_k, max 8).
         """
         if not self.vectorstore:
             raise ValueError("No document loaded. Call load_document() first.")
 
-        retriever = self.vectorstore.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": min(8, self.top_k * 2)},
+        overview_docs = self.vectorstore.similarity_search(
+            "document overview summary type purpose author date topics",
+            k=min(8, self.top_k * 2),
         )
-
-        # invoke() is used instead of the deprecated get_relevant_documents()
-        overview_docs = retriever.invoke(
-            "document overview summary type purpose author date topics"
+        result = (SUMMARY_PROMPT | self.llm).invoke(
+            {"context": self._format_context(overview_docs)}
         )
-        context_text = "\n\n".join([doc.page_content for doc in overview_docs])
-
-        # Pipe the prompt directly to the LLM (no retrieval chain needed here
-        # since we already have the context text assembled above)
-        summary_chain = SUMMARY_PROMPT | self.llm
-        result = summary_chain.invoke({"context": context_text})
-        return result.content.strip()
+        return _text(result)
 
     def query(self, question: str, chat_history: List[Dict] = None) -> Dict[str, Any]:
         """
-        Answer a user question using the RAG pipeline.
+        Answer a question about the loaded document.
 
         Flow:
-          1. Format chat history into plain text for prompt injection
-          2. Retrieve top-k chunks for the question (used by clarification gate)
-          3. Run clarification gate — if question is uninterpretable, return early
-          4. Run full RAG chain — retrieve + generate grounded answer
-          5. Extract source page numbers from retrieved chunk metadata
-          6. Return answer, page numbers, and clarification flag
+          1. Retrieve the top-k chunks once (shared by the gate and the answer)
+          2. Clarification gate — if the input is too vague, ask back
+          3. Grounded answer with per-point citations
+          4. Return the answer and the retrieved excerpts
 
-        Parameters
-        ----------
-        question     : the user's current question (from st.chat_input)
-        chat_history : previous messages from st.session_state, used for memory
+        Returns a dict with:
+          answer              — the model's answer (markdown)
+          sources             — list of {"label", "text"} for retrieved chunks
+          source_pages        — sorted page numbers retrieved (PDFs only)
+          contexts            — raw chunk texts (used by the evaluator)
+          needs_clarification — True if a clarifying question was returned
+          not_found           — True if the document did not contain an answer
         """
-        if not self.qa_chain:
+        if not self.vectorstore:
             raise ValueError("No document loaded. Call load_document() first.")
 
         history_text = self._format_history(chat_history or [])
-
-        # Retrieve context chunks upfront so the clarification gate can
-        # inspect the document before deciding if the question makes sense.
-        retriever = self.vectorstore.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": self.top_k},
-        )
-        context_docs = retriever.invoke(question)
-        context_text = "\n\n".join([doc.page_content for doc in context_docs])
+        docs = self.retrieve(question)
+        context_text = self._format_context(docs)
 
         # ── Clarification gate ────────────────────────────────────────────
-        # Ask the LLM whether the question is interpretable given the context.
-        # If not, return a clarifying question instead of a hallucinated answer.
-        clarify_chain = CLARIFY_PROMPT | self.llm
-        clarify_result = clarify_chain.invoke({
+        clarify = _text((CLARIFY_PROMPT | self.llm).invoke({
             "context": context_text,
             "input": question,
             "chat_history": history_text,
-        })
-        clarify_text = clarify_result.content.strip()
-
-        if clarify_text.startswith("CLARIFY:"):
-            # Extract the clarifying question and surface it to the user
-            clarifying_question = clarify_text[len("CLARIFY:"):].strip()
+        }))
+        if clarify.upper().startswith("CLARIFY"):
+            clarifying_question = clarify.split(":", 1)[-1].strip() or (
+                "What would you like to know about the document?"
+            )
             return {
                 "answer": f"Could you clarify — {clarifying_question}",
+                "sources": [],
                 "source_pages": [],
+                "contexts": [],
                 "needs_clarification": True,
+                "not_found": False,
             }
 
-        # ── Full RAG chain ────────────────────────────────────────────────
-        # Question passed clarification — run the retrieval + generation chain.
-        # The chain internally retrieves chunks again and passes them to GPT
-        # along with the question and formatted chat history.
-        result = self.qa_chain.invoke({
+        # ── Grounded answer ───────────────────────────────────────────────
+        answer = _text((RAG_PROMPT | self.llm).invoke({
+            "context": context_text,
             "input": question,
             "chat_history": history_text,
-        })
+            "not_found": NOT_FOUND_MESSAGE,
+        }))
 
-        # Extract page numbers from chunk metadata (1-indexed for display).
-        # FAISS returns metadata from the original LangChain Document objects,
-        # which include the page number assigned by PyPDFLoader / Docx2txtLoader.
-        source_pages = sorted(set([
-            doc.metadata.get("page", 0) + 1
-            for doc in result.get("context", [])
-        ]))
+        sources = [{"label": self._label(d), "text": d.page_content} for d in docs]
+        source_pages = sorted({int(d.metadata["page"]) + 1
+                               for d in docs if self.is_paged and "page" in d.metadata})
 
         return {
-            "answer": result["answer"],
+            "answer": answer,
+            "sources": sources,
             "source_pages": source_pages,
+            "contexts": [d.page_content for d in docs],
             "needs_clarification": False,
+            "not_found": answer.strip().strip('"').startswith(NOT_FOUND_MESSAGE),
         }
 
     def save_index(self, path: str = "faiss_index") -> str:
-        """
-        Persist the FAISS vector index to disk.
-        Useful if you want to reload a previously processed document without
-        re-embedding it (saves API calls and processing time).
-
-        Not currently called by app.py but available for future use.
-        """
+        """Persist the FAISS index to disk (not used by the app; kept for reuse)."""
         if self.vectorstore:
             self.vectorstore.save_local(path)
         return path

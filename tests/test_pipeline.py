@@ -55,3 +55,99 @@ class TestRAGPipeline:
         rag = RAGPipeline(api_key="test-key")
         with pytest.raises(ValueError, match="No document loaded"):
             rag.query("What is this about?")
+
+    @patch("src.rag_pipeline.OpenAIEmbeddings")
+    @patch("src.rag_pipeline.ChatOpenAI")
+    def test_no_temperature_passed_to_reasoning_model(self, mock_llm, mock_embeddings):
+        from src.rag_pipeline import RAGPipeline
+        RAGPipeline(api_key="test-key")
+        kwargs = mock_llm.call_args.kwargs
+        assert "temperature" not in kwargs
+        assert kwargs["reasoning_effort"]
+
+    def test_history_is_capped_and_skips_clarifications(self):
+        from src.rag_pipeline import RAGPipeline, MAX_HISTORY_MESSAGES
+        msgs = [{"role": "user", "content": f"q{i}"} for i in range(20)]
+        msgs.append({"role": "assistant", "content": "Could you clarify", "needs_clarification": True})
+        text = RAGPipeline._format_history(msgs)
+        assert len(text.splitlines()) == MAX_HISTORY_MESSAGES
+        assert "clarify" not in text and "q19" in text
+
+    def test_doc_extension_rejected(self):
+        from src.rag_pipeline import RAGPipeline
+        with pytest.raises(ValueError, match="Unsupported"):
+            RAGPipeline._load_file("old_file.doc")
+
+
+# ── End-to-end test with a fake model and fake embeddings (no API calls) ─────
+
+def _fake_pipeline(tmp_path, responses, top_k=2):
+    from langchain_core.embeddings import DeterministicFakeEmbedding
+    from langchain_core.language_models import FakeListChatModel
+    from src.rag_pipeline import RAGPipeline
+
+    with patch("src.rag_pipeline.OpenAIEmbeddings"), patch("src.rag_pipeline.ChatOpenAI"):
+        rag = RAGPipeline(api_key="test-key", chunk_size=200, top_k=top_k)
+    rag.embeddings = DeterministicFakeEmbedding(size=32)
+    rag.llm = FakeListChatModel(responses=responses)
+
+    # Minimal one-page PDF
+    from pypdf import PdfWriter
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    pdf = tmp_path / "doc.pdf"
+    with open(pdf, "wb") as f:
+        writer.write(f)
+    return rag, pdf
+
+
+def test_end_to_end_answer_with_sources(tmp_path):
+    from langchain_core.documents import Document
+    rag, pdf = _fake_pipeline(tmp_path, ["ANSWERABLE", "The fee is **£40** (p.2)."])
+    pages = [Document(page_content="Intro text about the scheme. " * 5, metadata={"page": 0}),
+             Document(page_content="The annual fee is £40 per member. " * 5, metadata={"page": 1})]
+    with patch.object(type(rag), "_load_file", staticmethod(lambda p: pages)):
+        n = rag.load_document(str(pdf))
+    assert n > 0
+    result = rag.query("What is the fee?")
+    assert result["answer"].startswith("The fee")
+    assert not result["needs_clarification"] and not result["not_found"]
+    assert len(result["sources"]) == 2 and len(result["contexts"]) == 2
+    assert all(s["label"].startswith("p.") for s in result["sources"])
+
+
+def test_end_to_end_clarify_and_not_found(tmp_path):
+    from langchain_core.documents import Document
+    from src.rag_pipeline import NOT_FOUND_MESSAGE
+    rag, pdf = _fake_pipeline(tmp_path, [
+        "CLARIFY: What would you like me to explain?",
+        "ANSWERABLE", NOT_FOUND_MESSAGE,
+    ])
+    pages = [Document(page_content="Some text. " * 30, metadata={"page": 0})]
+    with patch.object(type(rag), "_load_file", staticmethod(lambda p: pages)):
+        rag.load_document(str(pdf))
+    r1 = rag.query("explain")
+    assert r1["needs_clarification"] and r1["sources"] == []
+    r2 = rag.query("What is the capital of France?")
+    assert r2["not_found"]
+
+
+def test_empty_document_rejected(tmp_path):
+    from langchain_core.documents import Document
+    rag, pdf = _fake_pipeline(tmp_path, ["x"])
+    with patch.object(type(rag), "_load_file", staticmethod(lambda p: [Document(page_content="  ")])):
+        with pytest.raises(ValueError, match="No readable text"):
+            rag.load_document(str(pdf))
+
+
+def test_word_documents_use_excerpt_labels(tmp_path):
+    from langchain_core.documents import Document
+    rag, _ = _fake_pipeline(tmp_path, ["ANSWERABLE", "Answer (excerpt 1)."])
+    docx = tmp_path / "doc.docx"
+    docx.write_bytes(b"")
+    pages = [Document(page_content="Word content here. " * 20, metadata={"source": "doc.docx"})]
+    with patch.object(type(rag), "_load_file", staticmethod(lambda p: pages)):
+        rag.load_document(str(docx))
+    result = rag.query("What is here?")
+    assert all(s["label"].startswith("excerpt") for s in result["sources"])
+    assert result["source_pages"] == []

@@ -1,6 +1,7 @@
 # Environment
 .env
 *.env
+.streamlit/secrets.toml
 
 # Python
 __pycache__/
@@ -51,3 +52,9 @@ pip-wheel-metadata/
 # dotenv variants
 .env.*
 !.env.example
+
+# v2 sub-repo (has its own git history)
+v2/
+
+# public copy of v2 (separate repo)
+v2-public/
